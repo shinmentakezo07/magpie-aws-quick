@@ -570,6 +570,153 @@ function fakeMgr(fake) {
   }
 }
 
+function acknowledge(payload) {
+  const ack = payload.text.match(/\nReply only with (STORED-\d+)$/)?.[1]
+  if (!ack) return defaultScript(payload)
+  return [
+    { type: 'turn_usage', payload: { input_tokens: 10, output_tokens: 1 } },
+    { type: 'message_complete', payload: { text: ack } },
+  ]
+}
+
+test('splitContext preserves Smart input across fresh and reused frames, including escaped bytes', async () => {
+  const server = await startFakeQuick({ script: acknowledge })
+  try {
+    const sessions = createSessionStore()
+    const messages = []
+    for (const size of [48000, 96000, 144000]) {
+      const content = 'a'.repeat(size / 2) + 'MIDDLE🌏中文"\\\n' + 'b'.repeat(size / 2)
+      messages.push({ role: 'user', content })
+      const offset = server.state.userMessages.length
+      const response = await handleChatCompletions({
+        body: { model: 'smart', messages }, outpostMgr: fakeMgr(server), sessions, options: { splitContext: true },
+      })
+      assert.equal(response.status, 200)
+      const result = await response.json()
+      const frames = server.state.userMessages.slice(offset).map(message => message.payload)
+      assert.equal(frames.length, Math.ceil(size / 60000))
+      assert.equal(result.usage.completion_tokens, 7 + frames.length - 1)
+      assert.doesNotMatch(result.choices[0].message.content, /STORED-/)
+      const joined = frames.map(frame => frame.text.replace(/^.*?\n/, '').replace(/\nReply only with STORED-\d+$/, '')).join('')
+      assert.equal((frames.length === 1 ? frames[0].text : joined) === content, true)
+      messages.push(result.choices[0].message)
+    }
+    const sent = server.state.userMessages.map(message => message.payload)
+    assert.equal(new Set(sent.map(frame => frame.thread_id)).size, 1)
+    assert.equal(new Set(sent.map(frame => frame.message_id)).size, sent.length)
+    for (const frame of sent) assert.ok(frameBytes(frame.thread_id, frame) <= UPSTREAM_TEXT_LIMIT)
+  } finally { await server.close() }
+})
+
+test('splitContext is opt-in, works on every mode, and rejects excessive input before sending', async () => {
+  const server = await startFakeQuick({ script: acknowledge })
+  try {
+    const send = (model, options) => handleChatCompletions({
+      body: { model, messages: [{ role: 'user', content: 'x'.repeat(524289) }] },
+      outpostMgr: fakeMgr(server), options,
+    })
+    assert.equal((await send('smart', {})).status, 200)
+    assert.equal((await send('fast', {})).status, 200)
+    for (const model of ['smart', 'fast']) {
+      const oversized = await send(model, { splitContext: true })
+      assert.equal(oversized.status, 413)
+      assert.equal((await oversized.json()).error.type, 'invalid_request_error')
+    }
+    assert.equal(server.state.userMessages.length, 2)
+  } finally { await server.close() }
+})
+
+test('splitContext preserves escaped tool results without exposing acknowledgements in SSE', async () => {
+  const server = await startFakeQuick({ script: acknowledge })
+  try {
+    const content = '汉🌏"\\\n'.repeat(15000)
+    const response = await handleChatCompletions({
+      body: { model: 'smart', stream: true, tools: [{ type: 'function', function: { name: 'read', parameters: { type: 'object' } } }], messages: [
+        { role: 'tool', name: 'read', tool_call_id: 'abc', content },
+        { role: 'user', content: 'check' },
+      ] },
+      outpostMgr: fakeMgr(server), options: { splitContext: true },
+    })
+    assert.equal(response.status, 200)
+    assert.doesNotMatch(await response.text(), /STORED-|middle truncated/)
+    const frames = server.state.userMessages.map(message => message.payload)
+    assert.ok(frames.length > 1)
+    for (const frame of frames) assert.ok(frameBytes(frame.thread_id, frame) <= UPSTREAM_TEXT_LIMIT)
+    assert.ok(frames.map(frame => frame.text.replace(/^.*?\n/, '').replace(/\nReply only with STORED-\d+$/, '')).join('').includes(content))
+  } finally { await server.close() }
+})
+
+test('splitContext propagates fragment and final-turn failures before streaming headers', async () => {
+  for (const [event, status, final] of [
+    [{ type: 'error', code: 'usage_limit' }, 429],
+    [{ type: 'guardrail_blocked', payload: { code: 'usage_limit' } }, 429],
+    [{ type: 'tool_start' }, 502],
+    [{ type: 'turn_aborted' }, 499],
+    [{ type: 'stream_ended' }, 502],
+    [{ type: 'message_complete', payload: { text: 'unexpected' } }, 502],
+    [{ type: 'error', payload: { code: 'usage_limit' } }, 429, true],
+  ]) {
+    const server = await startFakeQuick({ script: payload =>
+      final && payload.text.startsWith('Input fragment') ? acknowledge(payload) : [event] })
+    try {
+      const response = await handleChatCompletions({
+        outpostMgr: fakeMgr(server), options: { splitContext: true, identity: crypto.randomUUID(), idleTimeoutMs: 1500 },
+        body: { model: 'smart', stream: true, messages: [{ role: 'user', content: 'x'.repeat(90000) }] },
+      })
+      assert.equal(response.status, status)
+      assert.equal(server.state.userMessages.length, final ? 2 : 1)
+    } finally { await server.close() }
+  }
+})
+
+test('splitContext rebuilds an expired thread once but never replays an acknowledged part', async () => {
+  for (const stale of [true, false]) {
+    let attempts = 0
+    const server = await startFakeQuick({ script(payload) {
+      if (++attempts === (stale ? 2 : 3)) return [{ type: 'error', payload: { message: 'expired' } }]
+      return acknowledge(payload)
+    } })
+    try {
+      const sessions = createSessionStore()
+      const messages = [{ role: 'user', content: 'opening' }]
+      const send = () => handleChatCompletions({
+        sessions, body: { messages, model: 'smart' }, options: { splitContext: true, sessionKey: 'test' }, outpostMgr: fakeMgr(server),
+      })
+      messages.push((await (await send()).json()).choices[0].message, { role: 'user', content: 'x'.repeat(90000) })
+      assert.equal((await send()).status, stale ? 200 : 502)
+      const sent = server.state.userMessages
+      assert.equal(sent.length, stale ? 4 : 3)
+      assert.equal(sent[0].threadId, sent[1].threadId)
+      if (stale) {
+        assert.notEqual(sent[1].threadId, sent[2].threadId)
+        assert.ok(sent[2].payload.text.includes('opening'))
+      } else {
+        assert.equal(sessions.size, 0)
+      }
+    } finally { await server.close() }
+  }
+})
+
+test('splitContext budgets escaped system instructions before tools and images', async () => {
+  const system = '"'.repeat(23040)
+  const tools = Array.from({ length: 24 }, (_, index) => ({
+    type: 'function', function: { name: `tool_${index}`, description: 'z'.repeat(620), parameters: { type: 'object', properties: {} } },
+  }))
+  for (const image of [false, true]) {
+    const content = [{ type: 'text', text: 'hello' }]
+    if (image) content.push({ type: 'image_url', image_url: { url: 'data:image/png;base64,' + 'A'.repeat(18432) } })
+    const result = await handleChatCompletions({
+      body: { model: 'smart', tools: image ? [] : tools, messages: [{ role: 'system', content: system }, { role: 'user', content }] },
+      outpostMgr: directMgr(fake), options: { toolConvention: 'tag', splitContext: true, fetchImpl: uploadFetch([]) },
+    })
+    assert.equal(result.status, 200)
+    const frame = fake.state.userMessages.at(-1).payload
+    assert.ok(frame.custom_prompt.endsWith(system))
+    assert.ok(image ? frame.attachments[0].path : frame.text.includes('tool_23'))
+    assert.ok(frameBytes(frame.thread_id, frame) <= UPSTREAM_TEXT_LIMIT)
+  }
+})
+
 test('usage carries Quick cost, context window and resolved model', async () => {
   const f = await startFakeQuick({
     script: () => [
@@ -3023,4 +3170,163 @@ test('session-key fallback rejects gateway call_text_N results the entry never m
   await r.json()
   const [tB, tA2] = [fake.state.userMessages[before - 1], fake.state.userMessages[before]]
   assert.notEqual(tA2.threadId, tB.threadId, 'a gateway text-call id must not splice into the sibling thread')
+})
+
+test('mid-stream "Something went wrong" cutoff after reasoning drains stale tail and continues in-stream on the same thread', async () => {
+  let turnNum = 0
+  const f = await startFakeQuick({
+    script: () => {
+      turnNum++
+      if (turnNum === 1) {
+        return [
+          { type: 'message_start', payload: { role: 'assistant' } },
+          { type: 'thinking_delta', payload: { delta: 'Planning the voxel village terrain and observation tower.' } },
+          // Partial buffered JSON tool call that never closed before the server cutoff.
+          { type: 'text_delta', payload: { delta: '```json\n{"status":"need_tool","calls":[{"name":"Write","input":{"content":"partial' } },
+          { type: 'error', payload: { message: 'Something went wrong — please try again.' } },
+          // Quick flushes the killed turn's trailing turn_usage + message_complete right after error.
+          { type: 'turn_usage', payload: { input_tokens: 100, output_tokens: 64000 } },
+          { type: 'message_complete', payload: {} },
+        ]
+      }
+      return [
+        { type: 'message_start', payload: { role: 'assistant' } },
+        { type: 'thinking_delta', payload: { delta: 'Resuming from observation tower and emitting Write.' } },
+        { type: 'text_delta', payload: { delta: '```json\n{"status":"need_tool","calls":[{"name":"Write","input":{"file_path":"scene.js","content":"ok"}}]}\n```' } },
+        { type: 'turn_usage', payload: { input_tokens: 120, output_tokens: 40 } },
+        { type: 'message_complete', payload: {} },
+      ]
+    },
+  })
+  try {
+    const res = await handleChatCompletions({
+      body: {
+        model: 'smart',
+        stream: true,
+        tools: [fnTool('Write')],
+        messages: [{ role: 'user', content: 'Build a voxel village' }],
+      },
+      outpostMgr: directMgr(f),
+      sessions: createSessionStore(),
+      options: { identity: 'cont-resume-acct', log: () => {} },
+    })
+    assert.equal(res.status, 200)
+    const events = await readSse(res)
+    assert.ok(!events.some((e) => e.error), 'no error chunk emitted to the client')
+    const calls = events.flatMap((e) => e.choices?.[0]?.delta?.tool_calls ?? [])
+    assert.equal(calls.length, 1)
+    assert.equal(calls[0].function.name, 'Write')
+    assert.deepEqual(JSON.parse(calls[0].function.arguments), { file_path: 'scene.js', content: 'ok' })
+    const reasoning = events.map((e) => e.choices?.[0]?.delta?.reasoning_content ?? '').join('')
+    assert.ok(reasoning.includes('Upstream stream interrupted'), 'surfaces a reasoning note when resuming')
+    assert.equal(f.state.userMessages.length, 2, 'sent original turn plus one continuation')
+    assert.equal(f.state.stopGenerations.length, 1, 'sent stop_generation to drain stale tail before continuing')
+    assert.equal(
+      f.state.userMessages[1].payload.thread_id,
+      f.state.userMessages[0].payload.thread_id,
+      'continuation reuses the exact same thread_id',
+    )
+    assert.ok(
+      f.state.userMessages[1].payload.text.includes('observation tower'),
+      'continuation carries the tail of captured reasoning',
+    )
+  } finally {
+    await f.close()
+  }
+})
+
+test('mid-stream continuation does not trigger before reasoning, after visible text, or when streamContinuations=0', async () => {
+  // 1) Fast "Something went wrong" with zero reasoning (e.g. plan-gating) must fail immediately.
+  {
+    const f = await startFakeQuick({
+      script: () => [{ type: 'error', payload: { message: 'Something went wrong — please try again.' } }],
+    })
+    try {
+      const res = await handleChatCompletions({
+        body: { model: 'smart', stream: true, messages: [{ role: 'user', content: 'hi' }] },
+        outpostMgr: directMgr(f),
+        sessions: createSessionStore(),
+        options: { identity: 'cont-noreason-acct', log: () => {} },
+      })
+      assert.equal(res.status, 502)
+      assert.equal(f.state.userMessages.length, 1)
+    } finally {
+      await f.close()
+    }
+  }
+  // 2) Visible text already emitted to the client must not trigger an in-stream continuation.
+  {
+    const f = await startFakeQuick({
+      script: () => [
+        { type: 'thinking_delta', payload: { delta: 'thinking...' } },
+        { type: 'text_delta', payload: { delta: 'Here is a visible answer that already streamed past the quota probe prefix.' } },
+        { type: 'error', payload: { message: 'Something went wrong — please try again.' } },
+      ],
+    })
+    try {
+      const res = await handleChatCompletions({
+        body: { model: 'smart', stream: true, messages: [{ role: 'user', content: 'hi' }] },
+        outpostMgr: directMgr(f),
+        sessions: createSessionStore(),
+        options: { identity: 'cont-hastext-acct', log: () => {} },
+      })
+      const events = await readSse(res)
+      assert.ok(events.some((e) => e.error), 'surfaces the error once visible text has already been emitted')
+      assert.equal(f.state.userMessages.length, 1)
+    } finally {
+      await f.close()
+    }
+  }
+  // 3) streamContinuations: 0 disables continuation even after reasoning.
+  {
+    const f = await startFakeQuick({
+      script: () => [
+        { type: 'thinking_delta', payload: { delta: 'deep reasoning...' } },
+        { type: 'error', payload: { message: 'Something went wrong — please try again.' } },
+      ],
+    })
+    try {
+      const res = await handleChatCompletions({
+        body: { model: 'smart', stream: true, messages: [{ role: 'user', content: 'hi' }] },
+        outpostMgr: directMgr(f),
+        sessions: createSessionStore(),
+        options: { identity: 'cont-disabled-acct', streamContinuations: 0, log: () => {} },
+      })
+      const events = await readSse(res)
+      assert.ok(events.some((e) => e.error), 'surfaces error when streamContinuations is 0')
+      assert.equal(f.state.userMessages.length, 1)
+    } finally {
+      await f.close()
+    }
+  }
+})
+
+test('a long reasoning-only cutoff with no continuation left fails as a non-retryable 422 (#50)', async () => {
+  const script = () => [
+    { type: 'thinking_delta', payload: { delta: 'Still writing the HUD…' } },
+    { type: 'error', payload: { message: 'Something went wrong — please try again.' } },
+  ]
+  const f = await startFakeQuick({ script })
+  try {
+    const run = (extra, stream) => handleChatCompletions({
+      body: { model: 'smart', stream, messages: [{ role: 'user', content: 'build the whole game' }] },
+      outpostMgr: directMgr(f),
+      sessions: createSessionStore(),
+      options: { identity: 'stall-acct', streamContinuations: 0, log: () => {}, ...extra },
+    })
+    const res = await run({ thinkOnlyStallMs: 0 }, false)
+    assert.equal(res.status, 422)
+    const body = await res.json()
+    assert.equal(body.error.type, 'invalid_request_error')
+    assert.match(body.error.message, /拆成更小的步骤/)
+
+    const events = await readSse(await run({ thinkOnlyStallMs: 0 }, true))
+    const err = events.find((e) => e.error)?.error
+    assert.equal(err?.code, 422)
+
+    const quick = await run({}, false)
+    assert.equal(quick.status, 502, 'a short reasoning-only failure stays retryable')
+  } finally {
+    await f.close()
+  }
 })
